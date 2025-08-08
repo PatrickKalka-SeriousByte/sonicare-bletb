@@ -269,7 +269,7 @@ class SonicareBLETB:
 
         if self._client is not None:
             _LOGGER.warning("%s: Get_services", self.name)
-            # get_services() removed for HA compatibility (2025+)
+            # await self._client.get_services()   ##et_services() removed for HA compatibility (2025+)
             for service in self._client.services:
                 for characteristic in service.characteristics:
                     try:
@@ -277,12 +277,11 @@ class SonicareBLETB:
                             characteristic.uuid
                         )
                         if "read" in value_char.properties:
-                            value = await self._client.read_gatt_char(
-                                characteristic.uuid
-                            )
-                            await self.process_characteristic_value(
-                                characteristic.uuid, value
-                            )
+                            try:
+                                value = await self._client.read_gatt_char(characteristic.uuid)
+                                await self.process_characteristic_value(characteristic.uuid, value)
+                            except (EOFError, Exception) as e:
+                                _LOGGER.debug("Skipping read of %s due to error: %s", characteristic.uuid, str(e))
                         if "indicate" in value_char.properties:
                             await self._client.start_notify(
                                 char_specifier=characteristic.uuid,
@@ -293,8 +292,8 @@ class SonicareBLETB:
                                 char_specifier=characteristic.uuid,
                                 callback=self._async_notification_handler,
                             )
-                    except Exception:
-                        _LOGGER.debug("Error on characteristic %s", characteristic.uuid)
+                    except Exception as e:
+                        _LOGGER.debug("Error on characteristic %s: %s", characteristic.uuid, str(e))
 
     async def _ensure_connected(self) -> None:
         """Ensure connection to device is established."""
