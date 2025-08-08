@@ -80,13 +80,15 @@ class SonicareBLETB:
         self._callbacks: list[Callable[[SonicareBLETBState], None]] = []
         self._disconnected_callbacks: list[Callable[[], None]] = []
         self._buf = b""
-        _LOGGER.warning("%s: Init", self.name)
+        self._notifying_characteristics = []
+
+        _LOGGER.debug("%s: Init", self.name)
 
     def set_ble_device_and_advertisement_data(
         self, ble_device: BLEDevice, advertisement_data: AdvertisementData
     ) -> None:
         """Set the ble device."""
-        _LOGGER.warning(
+        _LOGGER.debug(
             "%s: set_ble_device_and_advertisement_data: %s %s",
             self.name,
             ble_device,
@@ -169,7 +171,7 @@ class SonicareBLETB:
 
     def _fire_callbacks(self) -> None:
         """Fire the callbacks."""
-        _LOGGER.warning("%s: _fire_callbacks: %s", self.name, self._state)
+        _LOGGER.debug("%s: _fire_callbacks: %s", self.name, self._state)
         for callback in self._callbacks:
             callback(self._state)
 
@@ -177,7 +179,7 @@ class SonicareBLETB:
         self, callback: Callable[[SonicareBLETBState], None]
     ) -> Callable[[], None]:
         """Register a callback to be called when the state changes."""
-        _LOGGER.warning("%s: register_callback", self.name)
+        _LOGGER.debug("%s: register_callback", self.name)
 
         def unregister_callback() -> None:
             self._callbacks.remove(callback)
@@ -194,7 +196,7 @@ class SonicareBLETB:
         self, callback: Callable[[], None]
     ) -> Callable[[], None]:
         """Register a callback to be called when the state changes."""
-        _LOGGER.warning("%s: register_disconnected_callback", self.name)
+        _LOGGER.debug("%s: register_disconnected_callback", self.name)
 
         def unregister_callback() -> None:
             self._disconnected_callbacks.remove(callback)
@@ -203,7 +205,7 @@ class SonicareBLETB:
         return unregister_callback
 
     async def process_characteristic_value(self, characteristic_uuid, value) -> None:
-        _LOGGER.warning("Update characteristic %s with %s", characteristic_uuid, value)
+        _LOGGER.debug("Update characteristic %s with %s", characteristic_uuid, value)
         if characteristic_uuid == CHARACTERISTIC_DEVICE_NAME:
             self._ble_device.name = "".join([str(v) for v in value])
         elif characteristic_uuid == CHARACTERISTIC_HANDLE_TIME:
@@ -256,24 +258,37 @@ class SonicareBLETB:
         elif characteristic_uuid == CHARACTERISTIC_LOADED_SESSION_ID:
             self._state.loaded_session_id = value[0]
         else:
-            _LOGGER.debug(f"Unknown characteristic {characteristic_uuid} {value}")
+            _LOGGER.error(f"Unknown characteristic {characteristic_uuid} {value}")
 
         self._fire_callbacks()
 
     async def initialise(self) -> None:
-        _LOGGER.warning("%s: initialise", self.name)
+        _LOGGER.debug("%s: initialise", self.name)
         await self._ensure_connected()
-        _LOGGER.warning(
+        _LOGGER.debug(
             "%s: Subscribe to notifications; RSSI: %s", self.name, self.rssi
         )
 
         if self._client is not None:
-            _LOGGER.warning("%s: Get_services", self.name)
-            # await self._client.get_services()   ##et_services() removed for HA compatibility (2025+)
-            for service in self._client.services:
+            _LOGGER.debug("%s: Get_services", self.name)
+            if not self._client:
+                _LOGGER.error("%s: BLE client not available during initialise()", self.name)
+                return
+
+            if hasattr(self._client, "services"):
+                services = self._client.services
+            else:
+                services = await self._client.get_services()  # fallback
+
+            if not services:
+                _LOGGER.error("%s: No GATT services found", self.name)
+                return
+
+            for service in services:
                 for characteristic in service.characteristics:
+                    _LOGGER.debug("  Characteristic %s, properties: %s", characteristic.uuid, characteristic.properties)
                     try:
-                        value_char = self._client.services.get_characteristic(
+                        value_char = services.get_characteristic(
                             characteristic.uuid
                         )
                         if "read" in value_char.properties:
@@ -282,23 +297,23 @@ class SonicareBLETB:
                                 await self.process_characteristic_value(characteristic.uuid, value)
                             except (EOFError, Exception) as e:
                                 _LOGGER.debug("Skipping read of %s due to error: %s", characteristic.uuid, str(e))
-                        if "indicate" in value_char.properties:
-                            await self._client.start_notify(
-                                char_specifier=characteristic.uuid,
-                                callback=self._async_notification_handler,
-                            )
-                        if "notify" in value_char.properties:
-                            await self._client.start_notify(
-                                char_specifier=characteristic.uuid,
-                                callback=self._async_notification_handler,
-                            )
+                        if "indicate" in value_char.properties or "notify" in value_char.properties:
+                            try:
+                                await self._client.start_notify(
+                                    char_specifier=characteristic.uuid,
+                                    callback=self._async_notification_handler,
+                                )
+                                self._notifying_characteristics.append(characteristic.uuid)
+                            except Exception as e:
+                                _LOGGER.debug("Notify failed for %s: %s", characteristic.uuid, str(e))
                     except Exception as e:
                         _LOGGER.debug("Error on characteristic %s: %s", characteristic.uuid, str(e))
+
 
     async def _ensure_connected(self) -> None:
         """Ensure connection to device is established."""
         if self._connect_lock.locked():
-            _LOGGER.warning(
+            _LOGGER.debug(
                 "%s: Connection already in progress, waiting for it to complete; RSSI: %s",
                 self.name,
                 self.rssi,
@@ -309,7 +324,7 @@ class SonicareBLETB:
             # Check again while holding the lock
             if self._client and self._client.is_connected:
                 return
-            _LOGGER.warning("%s: Connecting; RSSI: %s", self.name, self.rssi)
+            _LOGGER.debug("%s: Connecting; RSSI: %s", self.name, self.rssi)
             client = await establish_connection(
                 BleakClientWithServiceCache,
                 self._ble_device,
@@ -318,21 +333,21 @@ class SonicareBLETB:
                 use_services_cache=True,
                 ble_device_callback=lambda: self._ble_device,
             )
-            _LOGGER.warning("%s: Connected; RSSI: %s", self.name, self.rssi)
+            _LOGGER.debug("%s: Connected; RSSI: %s", self.name, self.rssi)
 
             self._client = client
 
     async def _reconnect(self) -> None:
         """Attempt a reconnect"""
-        _LOGGER.warning("ensuring connection")
+        _LOGGER.debug("ensuring connection")
         try:
             await self._ensure_connected()
-            _LOGGER.warning("ensured connection - initialising")
+            _LOGGER.debug("ensured connection - initialising")
             await self.initialise()
         except BleakNotFoundError:
-            _LOGGER.debug("failed to ensure connection - backing off")
+            _LOGGER.warning("failed to ensure connection - backing off")
             await asyncio.sleep(BLEAK_BACKOFF_TIME)
-            _LOGGER.debug("reconnecting again")
+            _LOGGER.warning("reconnecting again")
             asyncio.create_task(self._reconnect())
 
     async def _async_notification_handler(
@@ -349,7 +364,7 @@ class SonicareBLETB:
                 "%s: Disconnected from device; RSSI: %s", self.name, self.rssi
             )
             return
-        _LOGGER.warning(
+        _LOGGER.debug(
             "%s: Device unexpectedly disconnected; RSSI: %s",
             self.name,
             self.rssi,
@@ -368,6 +383,7 @@ class SonicareBLETB:
         )
         await self._execute_disconnect()
 
+    # Now disconnect
     async def _execute_disconnect(self) -> None:
         """Execute disconnection."""
         async with self._connect_lock:
@@ -375,5 +391,16 @@ class SonicareBLETB:
             self._expected_disconnect = True
             self._client = None
             if client and client.is_connected:
-                # await client.stop_notify(CHARACTERISTIC_NOTIFY)
-                await client.disconnect()
+                # Stop all active notifications
+                for uuid in getattr(self, "_notifying_characteristics", []):
+                    try:
+                        await client.stop_notify(uuid)
+                    except Exception as e:
+                        _LOGGER.error("%s: Failed to stop notify for %s: %s", self.name, uuid, str(e))
+                try:
+                    await client.disconnect()
+                except EOFError:
+                    _LOGGER.error("%s: Disconnect failed due to EOFError (already gone)", self.name)
+                except Exception as e:
+                    _LOGGER.error("%s: Unexpected error during disconnect: %s", self.name, str(e))
+
